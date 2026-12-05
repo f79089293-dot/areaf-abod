@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+# بيانات حساب اللوحة (مولّدة من env وقت البناء)
+assets/js/panel-auth.js
