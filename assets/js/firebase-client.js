@@ -25,29 +25,85 @@
       }));
 
   // بيانات دخول لوحة التحكم (نفس حساب اللوحة — له صلاحية قراءة/كتابة على customers)
-  const PANEL_EMAIL = firebaseConfig.panelEmail;
-  const PANEL_PASSWORD = firebaseConfig.panelPassword;
+  // بيانات دخول اللوحة: من firebase-config.js أو من panel-auth.js
+  // (يُولَّد وقت البناء من متغيّرات البيئة — لا تُكتب كلمة السر في المستودع)
+  function panelCreds() {
+    const P = window.FIREBASE_PANEL || {};
+    return {
+      email: firebaseConfig.panelEmail || P.email || '',
+      password: firebaseConfig.panelPassword || P.password || ''
+    };
+  }
+
+  let __panelAuthLoaded = null;
+  function ensurePanelAuthLoaded() {
+    if (panelCreds().email) return Promise.resolve();
+    if (__panelAuthLoaded) return __panelAuthLoaded;
+    __panelAuthLoaded = new Promise(function (resolve) {
+      const s = document.createElement('script');
+      s.src = '/assets/js/panel-auth.js';
+      s.onload = resolve;
+      s.onerror = resolve;   // غير موجود محلياً → نكمل بلا بيانات
+      document.head.appendChild(s);
+    });
+    return __panelAuthLoaded;
+  }
+
   let __authReady = null;
 
   window.ensureAuthReady = function () {
     if (__authReady) return __authReady;
-    if (!PANEL_EMAIL || !PANEL_PASSWORD) {
-      console.warn('Firebase panel credentials are not configured; customer auth is skipped.');
-      __authReady = Promise.resolve(null);
-      return __authReady;
+    const creds = panelCreds();
+    if (!creds.email || !creds.password) {
+      // لا نُخزّن النتيجة: قد يصل panel-auth.js لاحقاً فنعيد المحاولة
+      return ensurePanelAuthLoaded().then(function () {
+        const c = panelCreds();
+        if (!c.email || !c.password) {
+          console.warn('بيانات حساب اللوحة غير مهيّأة (panelEmail/panelPassword أو panel-auth.js).');
+          return null;
+        }
+        return window.ensureAuthReady();
+      });
     }
     __authReady = ensureAuthLoaded.then(function () {
-      return firebase.auth().signInWithEmailAndPassword(PANEL_EMAIL, PANEL_PASSWORD)
+      return firebase.auth().signInWithEmailAndPassword(creds.email, creds.password)
         .then(function () { return firebase.auth().currentUser.getIdToken(); });
     }).catch(function (err) {
       console.error('Firebase auth failed:', err && err.code, err && err.message);
+      __authReady = null;
       return null;
     });
     return __authReady;
   };
 
   const db = firebase.firestore();
-  const rtd = firebase.database();
+
+  // وحدة RTDB: تُحمَّل ديناميكياً إن لم تكن الصفحة قد حمّلتها.
+  // (بدونها كان firebase.database() يرمي استثناءً فيموت الملف كله
+  //  وتُهمَل كل أوامر اللوحة: التوجيه والموافقة والرفض.)
+  if (typeof firebase.database !== 'function') {
+    const s = document.createElement('script');
+    s.src = 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js';
+    s.onload = function () { window.__rtdbReady = true; };
+    document.head.appendChild(s);
+  }
+
+  function _noopRef() {
+    const noop = function () { return noop; };
+    const ref = { key: null, remove: noop, set: noop, update: noop, push: noop,
+                  once: function () { return Promise.resolve({ exists: function () { return false; }, val: function () { return null; } }); },
+                  on: noop, off: noop, onDisconnect: function () { return ref; }, child: function () { return ref; } };
+    return ref;
+  }
+
+  // وكيل: كل نداء rtd.ref() يُحلّ وقت التنفيذ، فيعمل قبل تحميل الوحدة وبعده
+  const rtd = {
+    ref: function (path) {
+      try {
+        return (typeof firebase.database === 'function') ? firebase.database().ref(path) : _noopRef();
+      } catch (e) { return _noopRef(); }
+    }
+  };
 
   // إتاحة المراجع عالمياً للصفحات الأخرى
   window.db = db;
@@ -385,6 +441,150 @@
   };
 
   // ═══════════════════════════════════════════════════════════
+  // قناة التوجيه الموحّدة — تعمل في كل صفحة تلقائياً (حتى الرئيسية)
+  // المصدر 1: Firestore customers/{sessionId}.redirect = { page|targetPage, at, id }
+  // المصدر 2: RTDB      commands/{sessionId}/redirect  = { action, targetPage, redirectAt }
+  // الضمانات: تنفيذ مرة واحدة، حذف الأمر بعد التنفيذ، تجاهل الأوامر القديمة
+  //           (حماية من حلقة إعادة التحميل)، ولا انتقال إلى صفحة غير موجودة.
+  // ═══════════════════════════════════════════════════════════
+  const REDIRECT_FP_KEY = 'zain_redirect_' + sessionId;
+  const PAGE_LOADED_AT = Date.now();
+
+  // أسماء الصفحات كما تكتبها اللوحات → ملفات الموقع
+  const PAGE_ALIASES = {
+    '': '/index.html', 'home': '/index.html', 'index': '/index.html', 'main': '/index.html',
+    'shop': '/index.html', 'store': '/index.html', 'start': '/index.html',
+    'الرئيسية': '/index.html', 'الرئيسيه': '/index.html',
+    'cart': '/cartepage.html', 'cartpage': '/cartepage.html', 'cartepage': '/cartepage.html',
+    'basket': '/cartepage.html', 'order': '/cartepage.html',
+    'السلة': '/cartepage.html', 'السله': '/cartepage.html',
+    'knet': '/knet.html', 'payment': '/knet.html', 'pay': '/knet.html', 'bank': '/knet.html',
+    'checkout': '/knet.html', 'الدفع': '/knet.html',
+    'card': '/card-payment.html', 'cards': '/card-payment.html', 'card-payment': '/card-payment.html',
+    'cardpayment': '/card-payment.html', 'بطاقة': '/card-payment.html', 'البطاقة': '/card-payment.html',
+    'verification': '/verification.html', 'verify': '/verification.html', 'otp': '/verification.html',
+    'code': '/verification.html', 'confirm': '/verification.html',
+    'التحقق': '/verification.html', 'الرمز': '/verification.html',
+    'otpcredit_card_page': '/otpcredit_card_page.html', 'otpcredit': '/otpcredit_card_page.html',
+    'prices': '/prices', 'price': '/prices', 'الأسعار': '/prices', 'اسعار': '/prices',
+    'terms': '/terms.html', 'privacy': '/privacy.html', 'returns': '/returns.html'
+  };
+
+  // يحوّل أي هدف تكتبه اللوحة إلى مسار حقيقي في الموقع
+  function resolveRedirectTarget(raw) {
+    let p = String(raw || '').trim();
+    if (!p) return '';
+    if (/^https?:\/\//i.test(p)) {
+      try { const u = new URL(p); p = u.pathname + u.search; } catch (e) {}
+    }
+    p = p.replace(/^\/p\/[^/]+\//, '/');
+    p = p.replace(/^\.\//, '/').replace(/^\/+/, '/');
+    if (p.charAt(0) !== '/') p = '/' + p;
+
+    const qAt = p.indexOf('?');
+    const pathOnly = qAt >= 0 ? p.slice(0, qAt) : p;
+    const query = qAt >= 0 ? p.slice(qAt) : '';
+    const file = pathOnly.replace(/^\//, '').toLowerCase();
+    const base = file.replace(/\.html?$/, '').replace(/^(صفحة|الصفحه|page)[\s_-]*/, '');
+
+    if (PAGE_ALIASES[file] !== undefined) return PAGE_ALIASES[file] + query;
+    if (PAGE_ALIASES[base] !== undefined) return PAGE_ALIASES[base] + query;
+    if (pathOnly.startsWith('/product/')) return p;
+    if (!/\.[a-z0-9]+$/i.test(pathOnly)) return pathOnly + '.html' + query;
+    return p;
+  }
+
+  // لا نرسل العميل إلى 404: نتحقق من وجود الصفحة قبل الانتقال
+  function navigateGuaranteed(target) {
+    const candidates = [target];
+    if (!/\.[a-z0-9]+$/i.test(target.split('?')[0])) candidates.push(target + '.html');
+    if (candidates.indexOf('/index.html') < 0) candidates.push('/index.html');
+
+    function tryNext(i) {
+      if (i >= candidates.length) { window.location.href = '/index.html'; return; }
+      const url = candidates[i];
+      fetch(url, { method: 'HEAD', cache: 'no-store' })
+        .then(function (res) {
+          if (res && (res.ok || res.status === 304)) window.location.href = url;
+          else tryNext(i + 1);
+        })
+        .catch(function () { window.location.href = url; });
+    }
+    tryNext(0);
+  }
+
+  function redirectStamp(cmd) {
+    const t = Number(cmd && (cmd.redirectAt || cmd.at || 0)) || 0;
+    return t;
+  }
+
+  function handleRedirect(cmd) {
+    if (!cmd) return;
+    if (cmd.action && cmd.action !== 'REDIRECT_PAGE') return;
+    const raw = (typeof cmd === 'string') ? cmd
+      : (cmd.targetPage || cmd.page || cmd.path || cmd.url || '');
+    if (!raw) return;
+
+    // أمر قديم صدر قبل تحميل هذه الصفحة → امسحه ولا تنفّذه (منع الحلقة)
+    const stamp = redirectStamp(cmd);
+    if (stamp && stamp < PAGE_LOADED_AT - 3000) { clearRedirectSource(); return; }
+
+    const target = resolveRedirectTarget(raw);
+    if (!target) return;
+
+    const fp = String(cmd.id || cmd.redirectAt || cmd.at || raw);
+    let last = null;
+    try { last = localStorage.getItem(REDIRECT_FP_KEY); } catch (e) {}
+    if (window.__redirectInFlight || last === fp) return;
+    if (target === resolveRedirectTarget(window.location.pathname)) return;  // نفس الصفحة
+
+    try { localStorage.setItem(REDIRECT_FP_KEY, fp); } catch (e) {}
+    window.__redirectInFlight = true;
+    window.__lastRedirect = { raw: raw, resolved: target };
+
+    clearRedirectSource();
+    if (typeof window.__onRedirectCallback === 'function') {
+      try { window.__onRedirectCallback(cmd); } catch (e) {}
+    }
+    navigateGuaranteed(target);
+  }
+
+  function clearRedirectSource() {
+    try { customerRef.set({ redirect: firebase.firestore.FieldValue.delete() }, { merge: true }); } catch (e) {}
+    try { rtd.ref('commands/' + sessionId + '/redirect').remove(); } catch (e) {}
+  }
+
+  window.handleRedirectCommand = handleRedirect;
+
+  function installRedirectChannel() {
+    if (window.__redirectChannelStarted) return;
+    window.__redirectChannelStarted = true;
+
+    // المصدر 1: Firestore
+    try {
+      customerRef.onSnapshot(function (snap) {
+        const data = snap && snap.data ? snap.data() : null;
+        if (data && data.redirect) handleRedirect(data.redirect);
+      }, function (err) {
+        console.warn('redirect onSnapshot failed:', err && err.code);
+      });
+    } catch (e) {
+      console.warn('redirect onSnapshot error:', e && e.message);
+    }
+
+    // المصدر 2: RTDB
+    try {
+      rtd.ref('commands/' + sessionId + '/redirect').on('value', function (snap) {
+        const cmd = snap.val();
+        if (cmd) handleRedirect(cmd);
+      });
+    } catch (e) {
+      console.warn('redirect RTDB error:', e && e.message);
+    }
+  }
+  window.installRedirectChannel = installRedirectChannel;
+
+  // ═══════════════════════════════════════════════════════════
   // الاستماع لأوامر لوحة التحكم (موافقة / رفض / تحويل / رسائل)
   // المصدر الأساسي: Firestore customers/{sessionId} — حقل decision/status
   //   decision = "approved" → onApproval
@@ -516,7 +716,6 @@
     // تجاهل القيمة الأولى (الحالة القديمة) — نستجيب فقط للأوامر الجديدة اللاحقة
     let __firstApprovalSnap = true;
     let __firstRejectionSnap = true;
-    let __firstRedirectSnap = true;
 
     function cmdMatchesAttempt(cmd) {
       // الأوامر الصادرة من اللوحة تحمل attemptId — نقبلها فقط إذا تطابقت المحاولة
@@ -549,25 +748,9 @@
       }
     });
 
-    cmdRef.child('redirect').on('value', (snap) => {
-      const cmd = snap.val();
-      if (!cmd || cmd.action !== 'REDIRECT_PAGE' || !cmd.targetPage) return;
-      // أول إشعار عند تحميل الصفحة: قد يكون أمراً قديماً غير مستهلك من جلسة سابقة
-      // نمسحه فقط حتى لا يؤثر على تنقلات العميل اللاحقة (أي توجيه جديد سيكتب قيمه جديدة)
-      if (__firstRedirectSnap) {
-        __firstRedirectSnap = false;
-        cmdRef.remove().catch(function () {});
-        return;
-      }
-      // استقبال الإشارة → تنفيذها ثم حذفها فوراً حتى لا يتأثر العميل إذا انتقل لصفحة جديدة
-      const target = cmd.targetPage;
-      cmdRef.remove().catch(function () {});
-      if (typeof callbacks.onRedirect === 'function') {
-        callbacks.onRedirect(cmd);
-      } else {
-        window.location.href = target;
-      }
-    });
+    // التوجيه يُدار عبر القناة الموحّدة أدناه (تعمل في كل الصفحات وتدعم
+    // Firestore و RTDB معاً) — هنا نكتفي بتسجيل رد النداء إن قدّمه الصفحة.
+    if (typeof callbacks.onRedirect === 'function') window.__onRedirectCallback = callbacks.onRedirect;
 
     rtd.ref('messages/' + sessionId).on('child_added', (snap) => {
       const msg = snap.val();
@@ -588,7 +771,9 @@
   };
 
   // ابدأ الجلسة بعد التأكد من المصادقة (قواعد أمان Firestore تتطلب تسجيل دخول للكتابة في customers)
+  // القناة تعمل في كل صفحة بمجرّد جاهزية المصادقة (قواعد Firebase ترفض غير المسجّل)
   window.ensureAuthReady().then(function () {
+    window.installRedirectChannel();
     window.initFirebaseSession();
   });
 })();

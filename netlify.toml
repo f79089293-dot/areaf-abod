@@ -1,5 +1,7 @@
 [build]
   publish = "."
+  # يولّد assets/js/panel-auth.js من FIREBASE_PANEL_EMAIL/PASSWORD (لا يُفشل النشر)
+  command = "python3 build_panel_auth.py || true"
 
 # صفحة المنتج الديناميكية: كل /product/<id>/<slug> تُخدم بصفحة واحدة
 # تقرأ المعرّف من المسار وتجلب التفاصيل من Firestore (عرض فوري من النسخة المدمجة)
